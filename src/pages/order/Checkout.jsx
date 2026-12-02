@@ -4,6 +4,7 @@ import { api, peso, shrinkImage } from "@/lib/store";
 import { AREA_LABEL, COD_MAX, codAllowed, deliveryQuote } from "@/lib/delivery";
 import { ID_KINDS, MAX_IDS, discountBase, idDiscount } from "@/lib/discount";
 import MapPin from "@/pages/order/MapPin";
+import { signInWithGoogle, supabase } from "@/lib/auth";
 
 export default function Checkout({ store, menu, lines, setQty, mapsKey, location, locating, requestLocation, onBack, onPlaced }) {
   const [fulfillment, setFulfillment] = useState(store.allow_delivery ? "delivery" : "pickup");
@@ -16,7 +17,23 @@ export default function Checkout({ store, menu, lines, setQty, mapsKey, location
   const [pin, setPin] = useState(location);
   const [discountKind, setDiscountKind] = useState("");
   const [idPhotos, setIdPhotos] = useState([]);
+  const [session, setSession] = useState(undefined);
   const set = (k) => (e) => setForm((f) => ({ ...f, [k]: e.target.value }));
+  useEffect(() => {
+    supabase.auth.getSession().then(({ data }) => setSession(data.session));
+    const { data } = supabase.auth.onAuthStateChange((_event, s) => setSession(s));
+    return () => data.subscription.unsubscribe();
+  }, []);
+  const account = session?.user;
+  useEffect(() => {
+    const googleName = account?.user_metadata?.full_name || account?.user_metadata?.name;
+    if (googleName) setForm((f) => (f.name ? f : { ...f, name: googleName }));
+  }, [account]);
+  const signIn = async () => {
+    setError("");
+    const { error: e } = await signInWithGoogle();
+    if (e) setError(e.message);
+  };
   useEffect(() => {
     if (location) setPin(location);
   }, [location]);
@@ -91,6 +108,7 @@ export default function Checkout({ store, menu, lines, setQty, mapsKey, location
 
   const place = async () => {
     setError("");
+    if (!session) return setError("Please sign in with Google to place your order.");
     if (fulfillment === "delivery" && !pin) return setError("Turn on your location and set your pin so we know where to deliver.");
     if (!pay) return setError("Please choose how you'll pay.");
     if (discountKind && !idPhotos.length) return setError("Please upload a photo of each ID, or choose No discount.");
@@ -99,17 +117,16 @@ export default function Checkout({ store, menu, lines, setQty, mapsKey, location
     if (pay === "qrph" && proofTotal !== total) return setError(`Your total changed to ${peso(total)} after you uploaded a receipt for ${peso(proofTotal)}. Upload a receipt for ${peso(total)}, or change your order back.`);
     setBusy(true);
     try {
-      const { name, phone, email, address, address_notes, loyalty_phone } = form;
-      localStorage.setItem("rc-customer", JSON.stringify({ name, phone, email, address, address_notes, loyalty_phone }));
+      const { name, phone, address, address_notes } = form;
+      localStorage.setItem("rc-customer", JSON.stringify({ name, phone, address, address_notes }));
       const res = await api("/api/store/orders", {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", authorization: `Bearer ${session.access_token}` },
         body: JSON.stringify({
           store_id: store.id,
           fulfillment,
           name,
           phone,
-          email,
           address,
           address_notes,
           latitude: fulfillment === "delivery" ? pin?.lat : null,
@@ -120,7 +137,6 @@ export default function Checkout({ store, menu, lines, setQty, mapsKey, location
           payment_proof: pay === "qrph" ? proof : undefined,
           discount_kind: discountKind || undefined,
           id_photos: discountKind ? idPhotos : undefined,
-          loyalty_phone,
           items: lines.map((l) => ({ product_id: l.product_id, recipe_id: l.recipe_id, modifiers: l.modifiers, quantity: l.quantity, note: l.note })),
           expected_total: total,
           expected_fee: fulfillment === "delivery" ? fee : undefined,
@@ -214,11 +230,33 @@ export default function Checkout({ store, menu, lines, setQty, mapsKey, location
         </Block>
       )}
 
+      <Block title="Your account">
+        {session === undefined ? (
+          <p className="text-sm text-paper/60">Checking your account…</p>
+        ) : account ? (
+          <div className="flex items-center justify-between gap-3 border border-white/10 p-4 text-sm">
+            <span>
+              Signed in as <span className="text-cream">{account.email}</span>
+              <span className="block text-paper/60">This is your Red&apos;s loyalty account. Points from this order go here.</span>
+            </span>
+            <button type="button" onClick={() => supabase.auth.signOut()} className="shrink-0 text-paper/60 underline">
+              Sign out
+            </button>
+          </div>
+        ) : (
+          <div className="border border-white/10 p-4 text-sm text-paper/70">
+            <p>Sign in to order. Your account is also your Red&apos;s loyalty account, so you earn points on every order. Already a member? Use the same Google email and your points carry over.</p>
+            <button type="button" onClick={signIn} className="btn-solid mt-4 w-full">
+              Continue with Google
+            </button>
+          </div>
+        )}
+      </Block>
+
       <Block title="Your details">
         <div className="space-y-4">
           <Field label="Name" value={form.name} onChange={set("name")} max={60} autoComplete="name" />
           <Field label="Mobile number" value={form.phone} onChange={set("phone")} placeholder="0917 123 4567" type="tel" autoComplete="tel" max={16} />
-          <Field label="Loyalty number" value={form.loyalty_phone} onChange={set("loyalty_phone")} placeholder="Optional: mobile no. on your Red's loyalty account" type="tel" max={16} />
           <Field label="Notes for the store" value={form.notes} onChange={set("notes")} placeholder="Optional" max={300} />
           <input className="hidden" tabIndex={-1} autoComplete="off" value={form.website || ""} onChange={set("website")} aria-hidden="true" />
         </div>
@@ -299,8 +337,8 @@ export default function Checkout({ store, menu, lines, setQty, mapsKey, location
         <Row label="Total" value={peso(total)} strong />
       </div>
       {error && <p className="mt-4 text-sm text-red-brand">{error}</p>}
-      <button className="btn-solid mt-6 w-full" onClick={place} disabled={busy || tooFar || quoting || !lines.length || (fulfillment === "delivery" && !pin)}>
-        {busy ? "Placing order…" : `Place order · ${peso(total)}`}
+      <button className="btn-solid mt-6 w-full" onClick={place} disabled={busy || !account || tooFar || quoting || !lines.length || (fulfillment === "delivery" && !pin)}>
+        {busy ? "Placing order…" : account ? `Place order · ${peso(total)}` : "Sign in to place your order"}
       </button>
     </section>
   );
