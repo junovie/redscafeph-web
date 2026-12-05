@@ -447,6 +447,8 @@ async function placeOrder(request, env) {
     return bad("Invalid request");
   }
   if (body.website) return json({ ok: true });
+  const user = await signedInUser(request, env);
+  if (!user) return bad("Please sign in with Google to place your order.", 401);
 
   const stores = await loadStores(env);
   const store = stores.find((s) => s.branch_id === body.store_id);
@@ -554,9 +556,7 @@ async function placeOrder(request, env) {
     }
     if (idUris.some((u) => !u)) return bad("Please upload each ID as a photo (JPG or PNG).");
   }
-  // Points go to the member with this number. It's looked up only after the rate limit, so it can't be probed.
-  const loyaltyDigits = String(body.loyalty_phone ?? "").replace(/\D/g, "").slice(-10);
-  const member = loyaltyDigits.length === 10 ? await findLoyaltyMember(env, store.company_id, loyaltyDigits) : null;
+  const member = await loyaltyAccount(env, store.company_id, user, name, phone);
 
   const online = method === "maya" || method === "maya_qr";
   const order = {
@@ -569,7 +569,7 @@ async function placeOrder(request, env) {
     fulfillment,
     customer_name: name,
     customer_phone: phone,
-    customer_email: clean(body.email, 120),
+    customer_email: user.email,
     address: fulfillment === "delivery" ? address : "",
     address_notes: fulfillment === "delivery" ? clean(body.address_notes, 200) : "",
     latitude: lat,
@@ -583,9 +583,9 @@ async function placeOrder(request, env) {
     discount_id_count: discountKind ? idPhotos.length : null,
     discount_id_uris: idUris,
     discount_amount: discountAmount,
-    loyalty_phone: loyaltyDigits.length === 10 ? `0${loyaltyDigits}` : null,
-    loyalty_customer_id: member?.id || null,
-    loyalty_name: member?.full_name || null,
+    loyalty_phone: member.phone || null,
+    loyalty_customer_id: member.id,
+    loyalty_name: member.full_name || null,
     delivery_fee: fee,
     total,
     payment_method: method,
@@ -616,13 +616,41 @@ async function placeOrder(request, env) {
   return json({ ok: true, token, order_number: order.order_number }, 201);
 }
 
-async function findLoyaltyMember(env, companyId, last10) {
-  const found = await rows(env, `loyalty_customer?select=id,full_name,phone,points_balance&company_id=eq.${companyId}&is_active=not.is.false&phone=like.*${last10.slice(-4)}&limit=200`);
-  return (
-    found
-      .filter((c) => String(c.phone || "").replace(/\D/g, "").slice(-10) === last10)
-      .sort((a, b) => (b.points_balance || 0) - (a.points_balance || 0))[0] || null
-  );
+// The Google account signed in on the store (same Supabase project as Red's Perks).
+async function signedInUser(request, env) {
+  const jwt = /^Bearer (.+)$/.exec(request.headers.get("authorization") || "")?.[1];
+  if (!jwt) return null;
+  const res = await fetch(`${env.SUPABASE_URL.replace(/\/$/, "")}/auth/v1/user`, {
+    headers: { apikey: env.SUPABASE_SERVICE_ROLE_KEY, authorization: `Bearer ${jwt}` },
+  });
+  if (!res.ok) return null;
+  const user = await res.json();
+  const email = String(user?.email || "").trim().toLowerCase();
+  return email ? { id: user.id, email, name: clean(user.user_metadata?.full_name || user.user_metadata?.name, 60) } : null;
+}
+
+// Each customer account is their loyalty account, matched by email like Red's Perks; first order creates it.
+async function loyaltyAccount(env, companyId, user, name, phone) {
+  const found = await rows(env, `loyalty_customer?select=id,full_name,phone,email,is_active&company_id=eq.${companyId}&email=ilike.${encodeURIComponent(user.email)}&limit=20`);
+  const mine = found.filter((c) => String(c.email || "").trim().toLowerCase() === user.email);
+  const existing = mine.find((c) => c.is_active !== false) || mine[0];
+  if (existing) {
+    if (!existing.phone) await pos(env, `loyalty_customer?id=eq.${existing.id}`, { method: "PATCH", body: { phone }, headers: { prefer: "return=minimal" } });
+    return { ...existing, phone: existing.phone || phone };
+  }
+  const res = await pos(env, "loyalty_customer", {
+    method: "POST",
+    body: {
+      company_id: companyId,
+      full_name: name || user.name || user.email,
+      email: user.email,
+      phone,
+      qr_code_id: `${Date.now()}-${Math.random().toString(36).slice(2, 11)}`,
+      points_balance: 0,
+    },
+    headers: { prefer: "return=representation" },
+  });
+  return (await res.json())[0];
 }
 
 async function orderStatus(env, token) {
